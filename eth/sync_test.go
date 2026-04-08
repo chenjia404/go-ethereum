@@ -44,7 +44,7 @@ func testSnapSyncDisabling(t *testing.T, ethVer uint, snapVer uint) {
 	defer full.close()
 
 	// Sync up the two handlers via both `eth` and `snap`
-	caps := []p2p.Cap{{Name: "eth", Version: ethVer}, {Name: "snap", Version: snapVer}}
+	caps := []p2p.Cap{{Name: eth.ProtocolName, Version: ethVer}, {Name: "snap", Version: snapVer}}
 
 	emptyPipeEth, fullPipeEth := p2p.MsgPipe()
 	defer emptyPipeEth.Close()
@@ -55,12 +55,17 @@ func testSnapSyncDisabling(t *testing.T, ethVer uint, snapVer uint) {
 	defer emptyPeerEth.Close()
 	defer fullPeerEth.Close()
 
-	go empty.handler.runEthPeer(emptyPeerEth, func(peer *eth.Peer) error {
-		return eth.Handle((*ethHandler)(empty.handler), peer)
-	})
-	go full.handler.runEthPeer(fullPeerEth, func(peer *eth.Peer) error {
-		return eth.Handle((*ethHandler)(full.handler), peer)
-	})
+	errc := make(chan error, 4)
+	go func() {
+		errc <- empty.handler.runEthPeer(emptyPeerEth, func(peer *eth.Peer) error {
+			return eth.Handle((*ethHandler)(empty.handler), peer)
+		})
+	}()
+	go func() {
+		errc <- full.handler.runEthPeer(fullPeerEth, func(peer *eth.Peer) error {
+			return eth.Handle((*ethHandler)(full.handler), peer)
+		})
+	}()
 
 	emptyPipeSnap, fullPipeSnap := p2p.MsgPipe()
 	defer emptyPipeSnap.Close()
@@ -69,14 +74,23 @@ func testSnapSyncDisabling(t *testing.T, ethVer uint, snapVer uint) {
 	emptyPeerSnap := snap.NewPeer(snapVer, p2p.NewPeer(enode.ID{1}, "", caps), emptyPipeSnap)
 	fullPeerSnap := snap.NewPeer(snapVer, p2p.NewPeer(enode.ID{2}, "", caps), fullPipeSnap)
 
-	go empty.handler.runSnapExtension(emptyPeerSnap, func(peer *snap.Peer) error {
-		return snap.Handle((*snapHandler)(empty.handler), peer)
-	})
-	go full.handler.runSnapExtension(fullPeerSnap, func(peer *snap.Peer) error {
-		return snap.Handle((*snapHandler)(full.handler), peer)
-	})
+	go func() {
+		errc <- empty.handler.runSnapExtension(emptyPeerSnap, func(peer *snap.Peer) error {
+			return snap.Handle((*snapHandler)(empty.handler), peer)
+		})
+	}()
+	go func() {
+		errc <- full.handler.runSnapExtension(fullPeerSnap, func(peer *snap.Peer) error {
+			return snap.Handle((*snapHandler)(full.handler), peer)
+		})
+	}()
 	// Wait a bit for the above handlers to start
 	time.Sleep(250 * time.Millisecond)
+	select {
+	case err := <-errc:
+		t.Fatalf("peer connection failed: %v", err)
+	default:
+	}
 
 	// Check that snap sync was disabled
 	if err := empty.handler.downloader.BeaconSync(full.chain.CurrentBlock(), nil); err != nil {
@@ -91,9 +105,59 @@ func testSnapSyncDisabling(t *testing.T, ethVer uint, snapVer uint) {
 	for {
 		select {
 		case <-timeout.C:
-			t.Fatalf("snap sync not disabled after successful synchronisation")
+			t.Fatalf("snap sync not disabled after successful synchronisation: synced=%t mode=%v head=%d snap=%d target=%d peers=%d snapPeers=%d",
+				empty.handler.synced.Load(),
+				empty.handler.downloader.ConfigSyncMode(),
+				empty.chain.CurrentBlock().Number.Uint64(),
+				empty.chain.CurrentSnapBlock().Number.Uint64(),
+				full.chain.CurrentBlock().Number.Uint64(),
+				empty.handler.peers.len(),
+				empty.handler.peers.snapLen(),
+			)
 		case <-tick.C:
 			if empty.handler.synced.Load() && empty.handler.downloader.ConfigSyncMode() == ethconfig.FullSync {
+				return
+			}
+		}
+	}
+}
+
+func TestRangeSync69(t *testing.T) {
+	t.Parallel()
+
+	empty := newTestHandler(ethconfig.FullSync)
+	defer empty.close()
+
+	full := newTestHandlerWithBlocks(96, ethconfig.FullSync)
+	defer full.close()
+
+	emptyPipe, fullPipe := p2p.MsgPipe()
+	defer emptyPipe.Close()
+	defer fullPipe.Close()
+
+	emptyPeer := eth.NewPeer(eth.ETH69, p2p.NewPeer(enode.ID{1}, "", []p2p.Cap{{Name: "eth", Version: eth.ETH69}}), emptyPipe, empty.txpool)
+	fullPeer := eth.NewPeer(eth.ETH69, p2p.NewPeer(enode.ID{2}, "", []p2p.Cap{{Name: "eth", Version: eth.ETH69}}), fullPipe, full.txpool)
+	defer emptyPeer.Close()
+	defer fullPeer.Close()
+
+	go empty.handler.runEthPeer(emptyPeer, func(peer *eth.Peer) error {
+		return eth.Handle((*ethHandler)(empty.handler), peer)
+	})
+	go full.handler.runEthPeer(fullPeer, func(peer *eth.Peer) error {
+		return eth.Handle((*ethHandler)(full.handler), peer)
+	})
+
+	timeout := time.NewTimer(15 * time.Second)
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer timeout.Stop()
+	defer tick.Stop()
+
+	for {
+		select {
+		case <-timeout.C:
+			t.Fatalf("range sync did not complete: have %d want %d", empty.chain.CurrentBlock().Number.Uint64(), full.chain.CurrentBlock().Number.Uint64())
+		case <-tick.C:
+			if empty.chain.CurrentBlock().Hash() == full.chain.CurrentBlock().Hash() && empty.handler.synced.Load() {
 				return
 			}
 		}

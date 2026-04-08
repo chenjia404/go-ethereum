@@ -19,10 +19,12 @@ package eth
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/eth/ethconfig"
 	"github.com/ethereum/go-ethereum/eth/protocols/eth"
 	"github.com/ethereum/go-ethereum/p2p/enode"
 )
@@ -58,6 +60,19 @@ func (h *ethHandler) AcceptTxs() bool {
 func (h *ethHandler) Handle(peer *eth.Peer, packet eth.Packet) error {
 	// Consume any broadcasts and announces, forwarding the rest to the downloader
 	switch packet := packet.(type) {
+	case *eth.NewBlockHashesPacket:
+		if h.downloader.ConfigSyncMode() != ethconfig.FullSync {
+			return nil
+		}
+		hashes, numbers := packet.Unpack()
+		return h.handleBlockAnnounces(peer, hashes, numbers)
+
+	case *eth.NewBlockPacket:
+		if h.downloader.ConfigSyncMode() != ethconfig.FullSync {
+			return nil
+		}
+		return h.handleBlockBroadcast(peer, packet.Block)
+
 	case *eth.NewPooledTransactionHashesPacket:
 		return h.txFetcher.Notify(peer.ID(), packet.Types, packet.Sizes, packet.Hashes)
 
@@ -84,6 +99,24 @@ func (h *ethHandler) Handle(peer *eth.Peer, packet eth.Packet) error {
 	default:
 		return fmt.Errorf("unexpected eth packet type: %T", packet)
 	}
+}
+
+func (h *ethHandler) handleBlockAnnounces(peer *eth.Peer, hashes []common.Hash, numbers []uint64) error {
+	for i := 0; i < len(hashes); i++ {
+		peer.SetLatestBlock(hashes[i], numbers[i])
+		if !h.chain.HasBlock(hashes[i], numbers[i]) {
+			h.blockFetcher.Notify(peer.ID(), hashes[i], numbers[i], time.Now(), peer.RequestOneHeader, peer.RequestBodies)
+		}
+	}
+	h.chainSync.handlePeerEvent()
+	return nil
+}
+
+func (h *ethHandler) handleBlockBroadcast(peer *eth.Peer, block *types.Block) error {
+	peer.SetLatestBlock(block.Hash(), block.NumberU64())
+	h.blockFetcher.Enqueue(peer.ID(), block)
+	h.chainSync.handlePeerEvent()
+	return nil
 }
 
 // handleTransactions marks all given transactions as known to the peer

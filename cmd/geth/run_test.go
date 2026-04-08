@@ -18,11 +18,14 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
+	"runtime"
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/internal/cmdtest"
 	"github.com/ethereum/go-ethereum/internal/reexec"
 	"github.com/ethereum/go-ethereum/rpc"
@@ -58,6 +61,36 @@ func TestMain(m *testing.M) {
 func initGeth(t *testing.T) string {
 	args := []string{"--networkid=42", "init", "./testdata/clique.json"}
 	t.Logf("Initializing geth: %v ", args)
+	g := runGeth(t, args...)
+	datadir := g.Datadir
+	g.WaitExit()
+	return datadir
+}
+
+func initLegacyCliqueGeth(t *testing.T) string {
+	genesis, err := os.ReadFile("./testdata/clique.json")
+	if err != nil {
+		t.Fatalf("failed to read clique genesis: %v", err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(genesis, &payload); err != nil {
+		t.Fatalf("failed to decode clique genesis: %v", err)
+	}
+	config, ok := payload["config"].(map[string]any)
+	if !ok {
+		t.Fatal("clique genesis config is missing")
+	}
+	delete(config, "terminalTotalDifficulty")
+	legacyGenesis, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("failed to encode legacy clique genesis: %v", err)
+	}
+	genesisPath := t.TempDir() + "/legacy-clique.json"
+	if err := os.WriteFile(genesisPath, legacyGenesis, 0600); err != nil {
+		t.Fatalf("failed to write legacy clique genesis: %v", err)
+	}
+	args := []string{"--networkid=42", "init", genesisPath}
+	t.Logf("Initializing legacy clique geth: %v ", args)
 	g := runGeth(t, args...)
 	datadir := g.Datadir
 	g.WaitExit()
@@ -116,5 +149,68 @@ func waitForEndpoint(t *testing.T, endpoint string, timeout time.Duration) {
 			t.Fatal("endpoint", endpoint, "did not open within", timeout)
 		}
 		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+func TestUnlockCliqueMining(t *testing.T) {
+	datadir := initLegacyCliqueGeth(t)
+	coinbase := "0x02f0d131f1f97aef08aec6e3291b957d9efe7105"
+
+	importer := runGeth(t, "--datadir", datadir, "--lightkdf", "account", "import", "-password", "./testdata/password.txt", "./testdata/key.prv")
+	importer.Expect("Address: {02f0d131f1f97aef08aec6e3291b957d9efe7105}\n")
+	importer.ExpectExit()
+
+	var ipc string
+	if runtime.GOOS == "windows" {
+		ipc = `\\.\pipe\geth-unlock-` + fmt.Sprintf("%d", time.Now().UnixNano())
+	} else {
+		ipc = datadir + "/geth-unlock.ipc"
+	}
+	geth := runGeth(t,
+		"--datadir", datadir,
+		"--networkid", "42",
+		"--syncmode=full",
+		"--authrpc.port", "0",
+		"--port", "0",
+		"--nat", "none",
+		"--nodiscover",
+		"--maxpeers", "0",
+		"--cache", "64",
+		"--datadir.minfreedisk", "0",
+		"--ipcpath", ipc,
+		"--unlock", coinbase,
+		"--password", "./testdata/password.txt",
+		"--mine",
+		"--miner.etherbase", coinbase,
+	)
+	defer geth.Kill()
+
+	waitForEndpoint(t, ipc, 2*time.Minute)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	client, err := rpc.DialIPC(ctx, ipc)
+	if err != nil {
+		t.Fatalf("failed to dial geth IPC: %v", err)
+	}
+	defer client.Close()
+
+	tick := time.NewTicker(500 * time.Millisecond)
+	defer tick.Stop()
+
+	for {
+		var blockNumber hexutil.Uint64
+		if err := client.CallContext(ctx, &blockNumber, "eth_blockNumber"); err != nil {
+			t.Fatalf("failed to fetch block number: %v", err)
+		}
+		if uint64(blockNumber) > 0 {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for unlocked clique miner to produce a block")
+		case <-tick.C:
+		}
 	}
 }

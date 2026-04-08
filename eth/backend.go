@@ -20,6 +20,7 @@ package eth
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
@@ -31,6 +32,8 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/consensus"
+	"github.com/ethereum/go-ethereum/consensus/beacon"
+	"github.com/ethereum/go-ethereum/consensus/clique"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/filtermaps"
 	"github.com/ethereum/go-ethereum/core/history"
@@ -114,8 +117,9 @@ type Ethereum struct {
 
 	APIBackend *EthAPIBackend
 
-	miner    *miner.Miner
-	gasPrice *big.Int
+	miner     *miner.Miner
+	gasPrice  *big.Int
+	etherbase common.Address
 
 	networkID     uint64
 	netRPCService *ethapi.NetAPI
@@ -199,9 +203,13 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 		engine:          engine,
 		networkID:       networkID,
 		gasPrice:        config.Miner.GasPrice,
+		etherbase:       config.Miner.Etherbase,
 		p2pServer:       stack.Server(),
 		discmix:         enode.NewFairMix(discmixTimeout),
 		shutdownTracker: shutdowncheck.NewShutdownTracker(chainDb),
+	}
+	if eth.etherbase == (common.Address{}) {
+		eth.etherbase = config.Miner.PendingFeeRecipient
 	}
 	bcVersion := rawdb.ReadDatabaseVersion(chainDb)
 	var dbVer = "<nil>"
@@ -396,9 +404,19 @@ func makeExtraData(extra []byte) []byte {
 // NOTE, some of these services probably need to be moved to somewhere else.
 func (s *Ethereum) APIs() []rpc.API {
 	apis := ethapi.GetAPIs(s.APIBackend)
+	if cliqueEngine := s.cliqueEngine(); cliqueEngine != nil {
+		apis = append(apis, rpc.API{
+			Namespace: "clique",
+			Service:   clique.NewAPI(s.BlockChain(), cliqueEngine),
+		})
+	}
 
 	// Append all the local APIs and return
 	return append(apis, []rpc.API{
+		{
+			Namespace: "eth",
+			Service:   NewEthereumAPI(s),
+		},
 		{
 			Namespace: "miner",
 			Service:   NewMinerAPI(s),
@@ -422,11 +440,87 @@ func (s *Ethereum) ResetWithGenesisBlock(gb *types.Block) {
 	s.blockchain.ResetWithGenesisBlock(gb)
 }
 
+func (s *Ethereum) Etherbase() (common.Address, error) {
+	s.lock.RLock()
+	etherbase := s.etherbase
+	s.lock.RUnlock()
+
+	if etherbase != (common.Address{}) {
+		return etherbase, nil
+	}
+	return common.Address{}, errors.New("etherbase must be explicitly specified")
+}
+
+func (s *Ethereum) cliqueEngine() *clique.Clique {
+	if engine, ok := s.engine.(*clique.Clique); ok {
+		return engine
+	}
+	if engine, ok := s.engine.(*beacon.Beacon); ok {
+		if inner, ok := engine.InnerEngine().(*clique.Clique); ok {
+			return inner
+		}
+	}
+	return nil
+}
+
+// SetEtherbase sets the mining reward address.
+func (s *Ethereum) SetEtherbase(etherbase common.Address) {
+	s.lock.Lock()
+	s.etherbase = etherbase
+	s.lock.Unlock()
+
+	s.miner.SetEtherbase(etherbase)
+}
+
+// StartMining starts the legacy local miner loop.
+func (s *Ethereum) StartMining() error {
+	if s.IsMining() {
+		return nil
+	}
+	// Propagate the initial price point to the transaction pool.
+	s.lock.RLock()
+	price := s.gasPrice
+	s.lock.RUnlock()
+	s.txPool.SetGasTip(price)
+
+	// Configure the local mining address.
+	eb, err := s.Etherbase()
+	if err != nil {
+		log.Error("Cannot start mining without etherbase", "err", err)
+		return fmt.Errorf("etherbase missing: %w", err)
+	}
+	if cli := s.cliqueEngine(); cli != nil {
+		wallet, err := s.accountManager.Find(accounts.Account{Address: eb})
+		if wallet == nil || err != nil {
+			log.Error("Etherbase account unavailable locally", "err", err)
+			return fmt.Errorf("signer missing: %w", err)
+		}
+		cli.Authorize(eb, wallet.SignData)
+	}
+	s.handler.enableSyncedFeatures()
+	s.miner.Start()
+	return nil
+}
+
+// StopMining terminates the miner, both at the consensus engine level as well as
+// at the block creation level.
+func (s *Ethereum) StopMining() {
+	type threaded interface {
+		SetThreads(threads int)
+	}
+	if th, ok := s.engine.(threaded); ok {
+		th.SetThreads(-1)
+	}
+	s.miner.Stop()
+}
+
+func (s *Ethereum) IsMining() bool      { return s.miner.Mining() }
 func (s *Ethereum) Miner() *miner.Miner { return s.miner }
 
 func (s *Ethereum) AccountManager() *accounts.Manager  { return s.accountManager }
 func (s *Ethereum) BlockChain() *core.BlockChain       { return s.blockchain }
 func (s *Ethereum) TxPool() *txpool.TxPool             { return s.txPool }
+func (s *Ethereum) EventMux() *event.TypeMux           { return s.eventMux }
 func (s *Ethereum) BlobTxPool() *blobpool.BlobPool     { return s.blobTxPool }
 func (s *Ethereum) Engine() consensus.Engine           { return s.engine }
 func (s *Ethereum) ChainDb() ethdb.Database            { return s.chainDb }
@@ -435,6 +529,15 @@ func (s *Ethereum) Downloader() *downloader.Downloader { return s.handler.downlo
 func (s *Ethereum) Synced() bool                       { return s.handler.synced.Load() }
 func (s *Ethereum) SetSynced()                         { s.handler.enableSyncedFeatures() }
 func (s *Ethereum) ArchiveMode() bool                  { return s.config.NoPruning }
+
+// BroadcastMinedBlock announces a freshly sealed local block.
+func (s *Ethereum) BroadcastMinedBlock(block *types.Block) {
+	if broadcaster, ok := any(s.handler).(interface {
+		BroadcastBlock(*types.Block, bool)
+	}); ok {
+		broadcaster.BroadcastBlock(block, true)
+	}
+}
 
 // Protocols returns all the currently configured
 // network protocols to start.

@@ -18,7 +18,9 @@ package eth
 
 import (
 	"math/big"
+	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 )
 
@@ -30,6 +32,16 @@ type MinerAPI struct {
 // NewMinerAPI creates a new MinerAPI instance.
 func NewMinerAPI(e *Ethereum) *MinerAPI {
 	return &MinerAPI{e}
+}
+
+// Start starts the miner.
+func (api *MinerAPI) Start() error {
+	return api.e.StartMining()
+}
+
+// Stop terminates the miner.
+func (api *MinerAPI) Stop() {
+	api.e.StopMining()
 }
 
 // SetExtra sets the extra data string that is included when this miner mines a block.
@@ -55,4 +67,20 @@ func (api *MinerAPI) SetGasPrice(gasPrice hexutil.Big) bool {
 func (api *MinerAPI) SetGasLimit(gasLimit hexutil.Uint64) bool {
 	api.e.Miner().SetGasCeil(uint64(gasLimit))
 	return true
+}
+
+// SetEtherbase sets the etherbase of the miner.
+func (api *MinerAPI) SetEtherbase(etherbase common.Address) bool {
+	api.e.SetEtherbase(etherbase)
+	return true
+}
+
+// SetRecommitInterval updates the interval for miner sealing work recommitting.
+func (api *MinerAPI) SetRecommitInterval(interval int) {
+	api.e.Miner().SetRecommitInterval(time.Duration(interval) * time.Millisecond)
+}
+
+// GetHashrate returns the mining hashrate.
+func (api *MinerAPI) GetHashrate() uint64 {
+	return api.e.Miner().Hashrate()
 }

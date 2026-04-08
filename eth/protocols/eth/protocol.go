@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/forkid"
@@ -97,6 +98,22 @@ type StatusPacket struct {
 	LatestBlockHash common.Hash
 }
 
+// NewBlockHashesPacket announces one or more available blocks.
+type NewBlockHashesPacket []struct {
+	Hash   common.Hash
+	Number uint64
+}
+
+// Unpack retrieves the block hashes and numbers from the announcement packet.
+func (p *NewBlockHashesPacket) Unpack() ([]common.Hash, []uint64) {
+	hashes := make([]common.Hash, len(*p))
+	numbers := make([]uint64, len(*p))
+	for i, body := range *p {
+		hashes[i], numbers[i] = body.Hash, body.Number
+	}
+	return hashes, numbers
+}
+
 // TransactionsPacket is the network packet for broadcasting new transactions.
 type TransactionsPacket struct {
 	rlp.RawList[*types.Transaction]
@@ -154,6 +171,22 @@ func (hn *HashOrNumber) DecodeRLP(s *rlp.Stream) error {
 
 // BlockHeadersRequest represents a block header response.
 type BlockHeadersRequest []*types.Header
+
+// NewBlockPacket propagates an entire block together with its total difficulty.
+type NewBlockPacket struct {
+	Block *types.Block
+	TD    *big.Int
+}
+
+func (request *NewBlockPacket) sanityCheck() error {
+	if err := request.Block.SanityCheck(); err != nil {
+		return err
+	}
+	if tdlen := request.TD.BitLen(); tdlen > 100 {
+		return fmt.Errorf("too large block TD: bitlen %d", tdlen)
+	}
+	return nil
+}
 
 // BlockHeadersPacket represents a block header response over with request ID wrapping.
 type BlockHeadersPacket struct {
@@ -276,6 +309,9 @@ type BlockRangeUpdatePacket struct {
 func (*StatusPacket) Name() string { return "Status" }
 func (*StatusPacket) Kind() byte   { return StatusMsg }
 
+func (*NewBlockHashesPacket) Name() string { return "NewBlockHashes" }
+func (*NewBlockHashesPacket) Kind() byte   { return NewBlockHashesMsg }
+
 func (*TransactionsPacket) Name() string { return "Transactions" }
 func (*TransactionsPacket) Kind() byte   { return TransactionsMsg }
 
@@ -290,6 +326,9 @@ func (*GetBlockBodiesRequest) Kind() byte   { return GetBlockBodiesMsg }
 
 func (*BlockBodiesResponse) Name() string { return "BlockBodies" }
 func (*BlockBodiesResponse) Kind() byte   { return BlockBodiesMsg }
+
+func (*NewBlockPacket) Name() string { return "NewBlock" }
+func (*NewBlockPacket) Kind() byte   { return NewBlockMsg }
 
 func (*NewPooledTransactionHashesPacket) Name() string { return "NewPooledTransactionHashes" }
 func (*NewPooledTransactionHashesPacket) Kind() byte   { return NewPooledTransactionHashesMsg }

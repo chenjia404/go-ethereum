@@ -1427,16 +1427,23 @@ func MakeDatabaseHandles(max int) int {
 // setEtherbase retrieves the etherbase from the directly specified command line flags.
 func setEtherbase(ctx *cli.Context, cfg *ethconfig.Config) {
 	if ctx.IsSet(MinerEtherbaseFlag.Name) {
-		log.Warn("Option --miner.etherbase is deprecated as the etherbase is set by the consensus client post-merge")
+		addr := ctx.String(MinerEtherbaseFlag.Name)
+		if !common.IsHexAddress(addr) {
+			Fatalf("-%s: invalid etherbase address %q", MinerEtherbaseFlag.Name, addr)
+		}
+		cfg.Miner.Etherbase = common.HexToAddress(addr)
+		cfg.Miner.PendingFeeRecipient = cfg.Miner.Etherbase
 	}
-	if !ctx.IsSet(MinerPendingFeeRecipientFlag.Name) {
-		return
+	if ctx.IsSet(MinerPendingFeeRecipientFlag.Name) {
+		addr := ctx.String(MinerPendingFeeRecipientFlag.Name)
+		if !common.IsHexAddress(addr) {
+			Fatalf("-%s: invalid pending block producer address %q", MinerPendingFeeRecipientFlag.Name, addr)
+		}
+		cfg.Miner.PendingFeeRecipient = common.HexToAddress(addr)
+		if cfg.Miner.Etherbase == (common.Address{}) {
+			cfg.Miner.Etherbase = cfg.Miner.PendingFeeRecipient
+		}
 	}
-	addr := ctx.String(MinerPendingFeeRecipientFlag.Name)
-	if !common.IsHexAddress(addr) {
-		Fatalf("-%s: invalid pending block producer address %q", MinerPendingFeeRecipientFlag.Name, addr)
-	}
-	cfg.Miner.PendingFeeRecipient = common.HexToAddress(addr)
 }
 
 func SetP2PConfig(ctx *cli.Context, cfg *p2p.Config) {
@@ -1525,7 +1532,8 @@ func SetNodeConfig(ctx *cli.Context, cfg *node.Config) {
 		cfg.USB = ctx.Bool(USBFlag.Name)
 	}
 	if ctx.IsSet(InsecureUnlockAllowedFlag.Name) {
-		log.Warn(fmt.Sprintf("Option --%s is deprecated and has no effect", InsecureUnlockAllowedFlag.Name))
+		cfg.InsecureUnlockAllowed = ctx.Bool(InsecureUnlockAllowedFlag.Name)
+		log.Warn(fmt.Sprintf("Option --%s is deprecated and will be removed in a future release", InsecureUnlockAllowedFlag.Name))
 	}
 	if ctx.IsSet(DBEngineFlag.Name) {
 		dbEngine := ctx.String(DBEngineFlag.Name)
@@ -1679,9 +1687,6 @@ func setBlobPool(ctx *cli.Context, cfg *blobpool.Config) {
 }
 
 func setMiner(ctx *cli.Context, cfg *miner.Config) {
-	if ctx.Bool(MiningEnabledFlag.Name) {
-		log.Warn("The flag --mine is deprecated and will be removed")
-	}
 	if ctx.IsSet(MinerExtraDataFlag.Name) {
 		cfg.ExtraData = []byte(ctx.String(MinerExtraDataFlag.Name))
 	}

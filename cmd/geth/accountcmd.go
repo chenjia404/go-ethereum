@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/accounts"
@@ -27,6 +28,7 @@ import (
 	"github.com/ethereum/go-ethereum/cmd/utils"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/log"
 	"github.com/urfave/cli/v2"
 )
 
@@ -221,6 +223,21 @@ func accountList(ctx *cli.Context) error {
 	return nil
 }
 
+func makeAddress(ks *keystore.KeyStore, account string) (accounts.Account, error) {
+	if common.IsHexAddress(account) {
+		return accounts.Account{Address: common.HexToAddress(account)}, nil
+	}
+	index, err := strconv.Atoi(account)
+	if err != nil || index < 0 {
+		return accounts.Account{}, fmt.Errorf("invalid account address or index %q", account)
+	}
+	accs := ks.Accounts()
+	if len(accs) <= index {
+		return accounts.Account{}, fmt.Errorf("index %d higher than number of accounts %d", index, len(accs))
+	}
+	return accs[index], nil
+}
+
 // readPasswordFromFile reads the first line of the given file, trims line endings,
 // and returns the password and whether the reading was successful.
 func readPasswordFromFile(path string) (string, bool) {
@@ -237,6 +254,82 @@ func readPasswordFromFile(path string) (string, bool) {
 	}
 	// Sanitise DOS line endings.
 	return strings.TrimRight(lines[0], "\r"), true
+}
+
+func readPasswordsFromFile(path string) []string {
+	if path == "" {
+		return nil
+	}
+	text, err := os.ReadFile(path)
+	if err != nil {
+		utils.Fatalf("Failed to read password file: %v", err)
+	}
+	lines := strings.Split(string(text), "\n")
+	for i := range lines {
+		lines[i] = strings.TrimRight(lines[i], "\r")
+	}
+	return lines
+}
+
+func passphraseWithList(prompt string, confirmation bool, index int, passwords []string) string {
+	if len(passwords) > 0 {
+		if index < len(passwords) {
+			return passwords[index]
+		}
+		return passwords[len(passwords)-1]
+	}
+	return utils.GetPassPhrase(prompt, confirmation)
+}
+
+func unlockAccount(ks *keystore.KeyStore, account string, index int, passwords []string) (accounts.Account, string) {
+	resolved, err := makeAddress(ks, account)
+	if err != nil {
+		utils.Fatalf("Could not list accounts: %v", err)
+	}
+	for trial := 0; trial < 3; trial++ {
+		password := passphraseWithList(fmt.Sprintf("Unlocking account %s | Attempt %d/%d", account, trial+1, 3), false, index, passwords)
+		err = ks.Unlock(resolved, password)
+		if err == nil {
+			log.Info("Unlocked account", "address", resolved.Address)
+			return resolved, password
+		}
+		if ambiguous, ok := err.(*keystore.AmbiguousAddrError); ok {
+			resolved = ambiguousAddrRecovery(ks, ambiguous, password)
+			log.Info("Unlocked account", "address", resolved.Address)
+			return resolved, password
+		}
+		if !errors.Is(err, keystore.ErrDecrypt) {
+			break
+		}
+	}
+	utils.Fatalf("Failed to unlock account %s (%v)", account, err)
+	return accounts.Account{}, ""
+}
+
+func ambiguousAddrRecovery(ks *keystore.KeyStore, err *keystore.AmbiguousAddrError, auth string) accounts.Account {
+	fmt.Printf("Multiple key files exist for address %x:\n", err.Addr)
+	for _, a := range err.Matches {
+		fmt.Println("  ", a.URL)
+	}
+	fmt.Println("Testing your password against all of them...")
+	var match *accounts.Account
+	for i, a := range err.Matches {
+		if ks.Unlock(a, auth) == nil {
+			match = &err.Matches[i]
+			break
+		}
+	}
+	if match == nil {
+		utils.Fatalf("None of the listed files could be unlocked.")
+	}
+	fmt.Printf("Your password unlocked %s\n", match.URL)
+	fmt.Println("In order to avoid this warning, you need to remove the following duplicate key files:")
+	for _, a := range err.Matches {
+		if a != *match {
+			fmt.Println("  ", a.URL)
+		}
+	}
+	return *match
 }
 
 // accountCreate creates a new account into the keystore defined by the CLI flags.

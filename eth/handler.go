@@ -22,6 +22,7 @@ import (
 	"errors"
 	"maps"
 	"math"
+	"math/big"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -122,6 +123,7 @@ type handler struct {
 	maxPeers int
 
 	downloader     *downloader.Downloader
+	blockFetcher   *fetcher.BlockFetcher
 	txFetcher      *fetcher.TxFetcher
 	peers          *peerSet
 	txBroadcastKey [16]byte
@@ -134,7 +136,8 @@ type handler struct {
 	requiredBlocks map[uint64]common.Hash
 
 	// channels for fetcher, syncer, txsyncLoop
-	quitSync chan struct{}
+	quitSync  chan struct{}
+	chainSync *chainSyncer
 
 	wg sync.WaitGroup
 
@@ -189,6 +192,17 @@ func newHandler(config *handlerConfig) (*handler, error) {
 		return nil
 	}
 	h.txFetcher = fetcher.NewTxFetcher(h.chain, validateMeta, addTxs, fetchTx, h.removePeer)
+	validator := func(header *types.Header) error {
+		return h.chain.Engine().VerifyHeader(h.chain, header)
+	}
+	heighter := func() uint64 {
+		return h.chain.CurrentBlock().Number.Uint64()
+	}
+	inserter := func(blocks types.Blocks) (int, error) {
+		return h.chain.InsertChain(blocks)
+	}
+	h.blockFetcher = fetcher.NewBlockFetcher(false, h.chain.GetHeaderByHash, h.chain.GetBlockByHash, validator, h.BroadcastBlock, heighter, nil, inserter, h.removePeer)
+	h.chainSync = newChainSyncer(h)
 	return h, nil
 }
 
@@ -290,6 +304,7 @@ func (h *handler) runEthPeer(peer *eth.Peer, handler eth.Handler) error {
 			return err
 		}
 	}
+	h.chainSync.handlePeerEvent()
 	// Propagate existing transactions. new transactions appearing
 	// after this will be sent via broadcasts.
 	h.syncTransactions(peer)
@@ -425,6 +440,9 @@ func (h *handler) Start(maxPeers int) {
 
 	// start sync handlers
 	h.txFetcher.Start()
+	h.blockFetcher.Start()
+	h.wg.Add(1)
+	go h.chainSync.loop()
 
 	// start peer handler tracker
 	h.wg.Add(1)
@@ -435,6 +453,7 @@ func (h *handler) Stop() {
 	h.txsSub.Unsubscribe() // quits txBroadcastLoop
 	h.blockRange.stop()
 	h.txFetcher.Stop()
+	h.blockFetcher.Stop()
 	h.downloader.Terminate()
 
 	// Quit chainSync and txsync64.
@@ -449,6 +468,32 @@ func (h *handler) Stop() {
 	h.wg.Wait()
 
 	log.Info("Ethereum protocol stopped")
+}
+
+// BroadcastBlock will either propagate a block to a subset of its peers, or
+// will only announce its availability.
+func (h *handler) BroadcastBlock(block *types.Block, propagate bool) {
+	hash := block.Hash()
+	peers := h.peers.peersWithoutBlock(hash)
+	if len(peers) == 0 {
+		return
+	}
+	if propagate {
+		td := new(big.Int).Set(block.Difficulty())
+		count := int(math.Sqrt(float64(len(peers))))
+		if count < 1 {
+			count = 1
+		}
+		for _, peer := range peers[:count] {
+			peer.AsyncSendNewBlock(block, td)
+		}
+		return
+	}
+	if h.chain.HasBlock(hash, block.NumberU64()) {
+		for _, peer := range peers {
+			peer.AsyncSendNewBlockHash(block)
+		}
+	}
 }
 
 // BroadcastTransactions will propagate a batch of transactions

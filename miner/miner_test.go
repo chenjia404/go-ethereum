@@ -21,7 +21,9 @@ import (
 	"math/big"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/ethereum/go-ethereum/accounts"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus/clique"
 	"github.com/ethereum/go-ethereum/core"
@@ -165,4 +167,59 @@ func createMiner(t *testing.T) *Miner {
 	backend := NewMockBackend(bc, txpool)
 	miner := New(backend, config, engine)
 	return miner
+}
+
+func TestLegacyCliqueMining(t *testing.T) {
+	t.Parallel()
+
+	chainConfig := new(params.ChainConfig)
+	*chainConfig = *cliqueChainConfig
+	chainConfig.Clique = &params.CliqueConfig{
+		Period: 1,
+		Epoch:  cliqueChainConfig.Clique.Epoch,
+	}
+	engine := clique.New(chainConfig.Clique, rawdb.NewMemoryDatabase())
+	engine.Authorize(testBankAddress, func(account accounts.Account, mimeType string, message []byte) ([]byte, error) {
+		if account.Address != testBankAddress {
+			t.Fatalf("unexpected signer account %v", account.Address)
+		}
+		if mimeType != accounts.MimetypeClique {
+			t.Fatalf("unexpected signer mime type %q", mimeType)
+		}
+		return crypto.Sign(crypto.Keccak256(message), testBankKey)
+	})
+
+	miner, backend := newTestWorker(t, chainConfig, engine, rawdb.NewMemoryDatabase(), 0)
+	defer backend.chain.Stop()
+	defer miner.Close()
+
+	miner.Start()
+
+	deadline := time.After(5 * time.Second)
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+
+	for {
+		select {
+		case <-deadline:
+			t.Fatal("timed out waiting for clique miner to seal a block")
+		case <-tick.C:
+			head := backend.chain.CurrentBlock()
+			if head.Number.Uint64() == 0 {
+				continue
+			}
+			block := backend.chain.GetBlockByHash(head.Hash())
+			if block == nil {
+				t.Fatalf("missing sealed block %s from local chain", head.Hash())
+			}
+			signer, err := engine.Author(block.Header())
+			if err != nil {
+				t.Fatalf("failed to recover clique signer: %v", err)
+			}
+			if signer != testBankAddress {
+				t.Fatalf("unexpected signer: have %v want %v", signer, testBankAddress)
+			}
+			return
+		}
+	}
 }

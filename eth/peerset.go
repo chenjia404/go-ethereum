@@ -23,6 +23,7 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/eth/protocols/eth"
 	"github.com/ethereum/go-ethereum/eth/protocols/snap"
 	"github.com/ethereum/go-ethereum/p2p"
@@ -192,12 +193,51 @@ func (ps *peerSet) peer(id string) *ethPeer {
 	return ps.peers[id]
 }
 
+// peersWithoutBlock retrieves a list of peers that do not have a given block in
+// their set of known hashes so it might be propagated to them.
+func (ps *peerSet) peersWithoutBlock(hash common.Hash) []*ethPeer {
+	ps.lock.RLock()
+	defer ps.lock.RUnlock()
+
+	list := make([]*ethPeer, 0, len(ps.peers))
+	for _, p := range ps.peers {
+		if !p.KnownBlock(hash) {
+			list = append(list, p)
+		}
+	}
+	return list
+}
+
 // all returns all current peers.
 func (ps *peerSet) all() []*ethPeer {
 	ps.lock.RLock()
 	defer ps.lock.RUnlock()
 
 	return slices.Collect(maps.Values(ps.peers))
+}
+
+// peerWithHighestBlock retrieves the peer advertising the highest known block number.
+func (ps *peerSet) peerWithHighestBlock() *eth.Peer {
+	ps.lock.RLock()
+	defer ps.lock.RUnlock()
+
+	var (
+		best     *eth.Peer
+		bestNum  uint64
+		haveBest bool
+	)
+	for _, p := range ps.peers {
+		br := p.BlockRange()
+		if br == nil {
+			continue
+		}
+		if !haveBest || br.LatestBlock > bestNum {
+			best = p.Peer
+			bestNum = br.LatestBlock
+			haveBest = true
+		}
+	}
+	return best
 }
 
 // len returns if the current number of `eth` peers in the set. Since the `snap`

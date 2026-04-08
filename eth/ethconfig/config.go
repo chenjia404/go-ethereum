@@ -215,13 +215,16 @@ type Config struct {
 // Clique is allowed for now to live standalone, but ethash is forbidden and can
 // only exist on already merged networks.
 func CreateConsensusEngine(config *params.ChainConfig, db ethdb.Database) (consensus.Engine, error) {
-	if config.TerminalTotalDifficulty == nil {
-		log.Error("Geth only supports PoS networks. Please transition legacy networks using Geth v1.13.x.")
-		return nil, errors.New("'terminalTotalDifficulty' is not set in genesis block")
-	}
-	// Wrap previously supported consensus engines into their post-merge counterpart
 	if config.Clique != nil {
+		if config.TerminalTotalDifficulty == nil {
+			return clique.New(config.Clique, db), nil
+		}
 		return beacon.New(clique.New(config.Clique, db)), nil
 	}
+	if config.TerminalTotalDifficulty == nil {
+		log.Error("Geth only supports PoS networks or legacy Clique networks. Please transition other legacy networks using Geth v1.13.x.")
+		return nil, errors.New("'terminalTotalDifficulty' is not set in genesis block")
+	}
+	// Wrap previously supported consensus engines into their post-merge counterpart.
 	return beacon.New(ethash.NewFaker()), nil
 }

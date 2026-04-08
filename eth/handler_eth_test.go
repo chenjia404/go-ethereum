@@ -422,3 +422,111 @@ func testTransactionPropagation(t *testing.T, protocol uint) {
 		}
 	}
 }
+
+func TestBlockBroadcast69(t *testing.T) {
+	t.Parallel()
+
+	source := newTestHandler(ethconfig.FullSync)
+	defer source.close()
+
+	sink := newTestHandler(ethconfig.FullSync)
+	defer sink.close()
+
+	connectTestHandlers(t, eth.ETH69, source, sink)
+
+	block := appendTestBlock(t, source)
+	source.handler.BroadcastBlock(block, true)
+
+	waitForCurrentBlock(t, sink.chain, block)
+}
+
+func TestBlockAnnouncement69(t *testing.T) {
+	t.Parallel()
+
+	source := newTestHandler(ethconfig.FullSync)
+	defer source.close()
+
+	sink := newTestHandler(ethconfig.FullSync)
+	defer sink.close()
+
+	connectTestHandlers(t, eth.ETH69, source, sink)
+
+	block := appendTestBlock(t, source)
+	source.handler.BroadcastBlock(block, false)
+
+	waitForCurrentBlock(t, sink.chain, block)
+}
+
+func connectTestHandlers(t *testing.T, protocol uint, source, sink *testHandler) {
+	t.Helper()
+
+	sourcePipe, sinkPipe := p2p.MsgPipe()
+	t.Cleanup(func() {
+		sourcePipe.Close()
+		sinkPipe.Close()
+	})
+
+	sourcePeer := eth.NewPeer(protocol, p2p.NewPeerPipe(enode.ID{1}, "", nil, sourcePipe), sourcePipe, source.txpool)
+	sinkPeer := eth.NewPeer(protocol, p2p.NewPeerPipe(enode.ID{2}, "", nil, sinkPipe), sinkPipe, sink.txpool)
+	t.Cleanup(func() {
+		sourcePeer.Close()
+		sinkPeer.Close()
+	})
+
+	go source.handler.runEthPeer(sourcePeer, func(peer *eth.Peer) error {
+		return eth.Handle((*ethHandler)(source.handler), peer)
+	})
+	go sink.handler.runEthPeer(sinkPeer, func(peer *eth.Peer) error {
+		return eth.Handle((*ethHandler)(sink.handler), peer)
+	})
+
+	deadline := time.After(2 * time.Second)
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+
+	for {
+		if source.handler.peers.len() == 1 && sink.handler.peers.len() == 1 {
+			return
+		}
+		select {
+		case <-deadline:
+			t.Fatal("timed out waiting for eth peers to connect")
+		case <-tick.C:
+		}
+	}
+}
+
+func appendTestBlock(t *testing.T, handler *testHandler) *types.Block {
+	t.Helper()
+
+	parentHead := handler.chain.CurrentBlock()
+	parent := handler.chain.GetBlockByHash(parentHead.Hash())
+	if parent == nil {
+		t.Fatalf("missing current parent block %s", parentHead.Hash())
+	}
+	blocks, _ := core.GenerateChain(handler.chain.Config(), parent, ethash.NewFaker(), handler.db, 1, nil)
+	if _, err := handler.chain.InsertChain(blocks); err != nil {
+		t.Fatalf("failed to append test block: %v", err)
+	}
+	return blocks[0]
+}
+
+func waitForCurrentBlock(t *testing.T, chain *core.BlockChain, want *types.Block) {
+	t.Helper()
+
+	deadline := time.After(5 * time.Second)
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+
+	for {
+		head := chain.CurrentBlock()
+		if head.Hash() == want.Hash() {
+			return
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("timed out waiting for block %d %s, have %d %s", want.NumberU64(), want.Hash(), head.Number.Uint64(), head.Hash())
+		case <-tick.C:
+		}
+	}
+}

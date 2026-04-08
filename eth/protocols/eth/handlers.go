@@ -32,6 +32,39 @@ import (
 	"github.com/ethereum/go-ethereum/trie"
 )
 
+func handleNewBlockHashes(backend Backend, msg Decoder, peer *Peer) error {
+	ann := new(NewBlockHashesPacket)
+	if err := msg.Decode(ann); err != nil {
+		return err
+	}
+	for _, block := range *ann {
+		peer.knownBlocks.Add(block.Hash)
+	}
+	return backend.Handle(peer, ann)
+}
+
+func handleNewBlock(backend Backend, msg Decoder, peer *Peer) error {
+	ann := new(NewBlockPacket)
+	if err := msg.Decode(ann); err != nil {
+		return err
+	}
+	if err := ann.sanityCheck(); err != nil {
+		return err
+	}
+	if hash := types.CalcUncleHash(ann.Block.Uncles()); hash != ann.Block.UncleHash() {
+		log.Warn("Propagated block has invalid uncles", "have", hash, "exp", ann.Block.UncleHash())
+		return nil
+	}
+	if hash := types.DeriveSha(ann.Block.Transactions(), trie.NewStackTrie(nil)); hash != ann.Block.TxHash() {
+		log.Warn("Propagated block has invalid body", "have", hash, "exp", ann.Block.TxHash())
+		return nil
+	}
+	ann.Block.ReceivedAt = msg.Time()
+	ann.Block.ReceivedFrom = peer
+	peer.knownBlocks.Add(ann.Block.Hash())
+	return backend.Handle(peer, ann)
+}
+
 func handleGetBlockHeaders(backend Backend, msg Decoder, peer *Peer) error {
 	// Decode the complex header query
 	var query GetBlockHeadersPacket
