@@ -463,6 +463,12 @@ func (p *Peer) bufferReceipts(requestId uint64, receiptLists []*ReceiptList, las
 		if len(buffer.list) > 0 {
 			lastBlock += len(buffer.list) - 1
 		}
+		// Reject responses that claim more block receipt lists than were requested.
+		// Without this check, indexing gasUsed/timestamps panics and takes down the process.
+		if lastBlock >= len(buffer.gasUsed) || lastBlock >= len(buffer.timestamps) || lastBlock >= len(buffer.request) {
+			delete(p.receiptBuffer, requestId)
+			return fmt.Errorf("incomplete receipt response exceeds requested block count: index %d, requested %d", lastBlock, len(buffer.request))
+		}
 		gasUsed := buffer.gasUsed[lastBlock]
 		timestamp := buffer.timestamps[lastBlock]
 		logSize, err := p.validateLastBlockReceipt(receiptLists, requestId, gasUsed, timestamp)
@@ -487,6 +493,12 @@ func (p *Peer) bufferReceipts(requestId uint64, receiptLists []*ReceiptList, las
 	if len(buffer.list) == 0 {
 		delete(p.receiptBuffer, requestId)
 		return nil
+	}
+	// Final fragment may continue the last buffered block and then append
+	// subsequent blocks; reject if that would exceed the original request.
+	if len(buffer.list)-1+len(receiptLists) > len(buffer.request) {
+		delete(p.receiptBuffer, requestId)
+		return fmt.Errorf("receipt response exceeds requested block count: have %d, requested %d", len(buffer.list)-1+len(receiptLists), len(buffer.request))
 	}
 	// Aggregate the cached result into the packet.
 	buffer.list[len(buffer.list)-1].Append(receiptLists[0])
